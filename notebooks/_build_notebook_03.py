@@ -193,6 +193,7 @@ cells = [
         fdk_back_project,
         fdk_3d,
     )
+    from src.scan_config import suggest_cone_beam_geometry
 
     FIG_DIR = REPO_ROOT / "results" / "figures"
     FIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -490,51 +491,92 @@ cells = [
     """),
 
     md(r"""
-    ## 6. Real anatomy: Digimouse 3-D FDK at full resolution
+    ## 6. Real anatomy: Digimouse 3-D FDK with auto-configured geometry
 
-    The Digimouse atlas is a labelled 0.1 mm voxel mouse phantom
-    (shape $(208, 992, 380)$, ~80 M voxels). We reconstruct at full
-    resolution (downsample=1) — at this scale the consumer-GPU memory
-    budget is comfortable (~8 GB peak) and one full FDK pass completes
-    in ~15 s end-to-end. Geometry is micro-CT-scale (SAD = 200 mm,
-    SDD = 300 mm). The rotation axis is **y** because the mouse's
-    long axis is stored along $y$ in this atlas (so the orbit is
-    around the body's long axis, like a clinical axial CT).
+    Up to now we have been hand-picking ``MultiAngleConeBeam3D``
+    parameters (detector_shape, SAD, SDD, n_views) and tuning them
+    until things ran. That is bug-prone: a too-small detector
+    silently truncates the head/tail of a long object, under-sampling
+    n_views produces angular aliasing, and a "nice round" SAD/SDD
+    might bear no relation to a real scanner.
+
+    The function ``src.scan_config.suggest_cone_beam_geometry``
+    replaces the guesswork with **four physics-driven rules**:
+
+    1. **SAD / SDD** from a ``scanner_type`` preset
+       (``preclinical`` ≈ desktop small-animal CBCT; ``clinical`` ≈
+       human helical CT). These are industry-typical values, not
+       arbitrary choices.
+    2. **Detector size** covers the object's largest projected
+       silhouette ($\sqrt{W^2+D^2}$ transaxial, $H$ axial), multiplied
+       by the magnification $M = \text{SDD}/\text{SAD}$ and padded by
+       a coverage margin. This rule directly fixes the Digimouse
+       head/tail truncation that plagued the earlier hand-tuned
+       geometry (a detector of 384×192 simply did not cover the
+       ~99 mm long mouse magnified 2× to ~198 mm).
+    3. **Detector pixel size** equals the transaxial voxel size
+       multiplied by $M$. The detector's iso-plane equivalent pitch
+       is therefore the voxel size — Nyquist-matched at the object.
+    4. **n_views** satisfies the parallel-beam Nyquist bound
+       $\geq \tfrac{\pi}{2} N_\text{cols}$, rounded up to the next
+       multiple of 30.
+
+    The Digimouse atlas long axis is stored along $y$, so the call
+    passes ``rotation_axis='y'``. We use Digimouse at downsample=2
+    (0.2 mm voxel) for the demo: at this resolution the auto-config
+    produces a detector and view count that fit comfortably on a 16
+    GB consumer GPU in about half a minute. At full resolution
+    (downsample=1) the auto-configured detector grows to ~1140×500
+    pixels and ~810 views, which doubles or triples the budget; the
+    FDK algorithm itself does not care, but the demo is more
+    interactive at downsample=2.
+
+    > **Tuy completeness.** A single circular cone-beam orbit only
+    > sees every direction in the central plane; off-axis voxels see
+    > a tilted cone and lose information. FDK absorbs that loss as a
+    > smooth attenuation that grows with $|z|$ (the cone-beam
+    > artefact of §5). Covering a longer object exposes more voxels
+    > to large cone angles, so the auto-configured geometry below
+    > shows **more** axial softening at the body extremes than the
+    > old truncated geometry. The trade-off is honest: complete
+    > coverage and a documented artefact beats a clean-looking but
+    > silently cropped recon. Truly long objects (full thorax,
+    > head-to-tail) are imaged with **helical CT** in clinical
+    > practice; circular CBCT is a working approximation.
     """),
 
     code(r"""
     if DEVICE == "cuda":
         torch.cuda.empty_cache()
 
-    ph_dm = load_digimouse(downsample=1)        # 0.1 mm voxel, ~80M voxels
+    ph_dm = load_digimouse(downsample=2)        # 0.2 mm voxel, ~10M voxels
     label_dm = ph_dm.label_volume
     mu_dm = digimouse_inflated_lung_mu_map(
         label_dm, energy_keV=80.0, organ_map=ph_dm.organ_map,
     ).astype(np.float32)
     print(f"Digimouse mu : shape={mu_dm.shape}, voxel={ph_dm.voxel_size_mm} mm, "
-          f"mu range [{mu_dm.min():.3f}, {mu_dm.max():.3f}]")
+          f"mu range [{mu_dm.min():.3f}, {mu_dm.max():.3f}]\n")
 
-    geom_dm = MultiAngleConeBeam3D(
+    # All geometry parameters derived from the object size + scanner class.
+    # rotation_axis='y' tells the helper that the long axis (Ny=496) is
+    # the rotation/axial axis; the detector rows therefore size to cover
+    # the full mouse length, fixing the prior axial truncation.
+    geom_dm = suggest_cone_beam_geometry(
         volume_shape=mu_dm.shape,
         voxel_size_mm=ph_dm.voxel_size_mm,
-        n_views=180,                          # half-sweep is enough for FDK demo
-        detector_shape=(384, 192),
-        detector_pixel_size_mm=0.3,
-        source_to_isocenter_mm=200.0,
-        source_to_detector_mm=300.0,
+        scanner_type="preclinical",
         rotation_axis="y",
     )
-    print(f"CBCT geom    : sinogram_shape={geom_dm.sinogram_shape}, "
-          f"SAD={geom_dm.source_to_isocenter_mm} mm, SDD={geom_dm.source_to_detector_mm} mm")
 
-    # view_chunk=2 + step_mm=0.4 keeps the per-chunk ray-position tensor
-    # well under the 16 GB consumer-GPU budget (positions_idx ≈ 1.3 GB
-    # at this setting; the volume itself is ~0.3 GB at full resolution).
+    # view_chunk=1 + step_mm=0.4 keeps the per-chunk ray-position tensor
+    # under the 16 GB consumer-GPU budget for the auto-configured
+    # detector (572 × 250 at ds=2, large enough that view_chunk=2 would
+    # peak ~16 GB).
     if DEVICE == "cuda":
         torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     sino_dm = generate_sinogram_3d(mu_volume=mu_dm, geometry=geom_dm,
-                                    backend="pytorch", view_chunk=2,
+                                    backend="pytorch", view_chunk=1,
                                     step_mm=0.4)
     if DEVICE == "cuda":
         torch.cuda.synchronize()
@@ -634,6 +676,87 @@ cells = [
     """),
 
     md(r"""
+    ### Honest cone-artefact quantification
+
+    Now that the auto-configured detector covers the full mouse
+    length, we can read off the cone-beam artefact directly: at every
+    axial position $y$, how much does the FDK recon attenuate inside
+    the body silhouette relative to the phantom? The body silhouette
+    is "phantom voxels above a soft-tissue threshold" — that masks
+    out air outside the body and lets us compute a meaningful ratio
+    of mean recon mu over mean phantom mu per slice. A flat profile
+    at 1.0 would be perfect; an FDK with circular orbit gives a
+    smooth bowl-shaped dropoff toward the body extremes.
+    """),
+
+    code(r"""
+    # Per-axial-slice mean recon / mean phantom, inside a body-tissue
+    # silhouette (phantom mu > 0.02 cm^-1 ~ above adipose / lung).
+    body_mask = mu_dm > 0.02
+    ratios = np.zeros(Ny, dtype=np.float32)
+    y_mm = (np.arange(Ny) - (Ny - 1) / 2.0) * vy_dm     # axial mm from mid-plane
+    for j in range(Ny):
+        ph_slab = mu_dm[:, j, :][body_mask[:, j, :]]
+        rc_slab = recon_dm[:, j, :][body_mask[:, j, :]]
+        if ph_slab.size > 50:
+            ratios[j] = rc_slab.mean() / max(ph_slab.mean(), 1e-6)
+        else:
+            ratios[j] = np.nan
+
+    # Summarise: central +- 10 mm and +- 30 mm bands.
+    centre_mask = np.abs(y_mm) < 10.0
+    band30_mask = (np.abs(y_mm) > 20.0) & (np.abs(y_mm) < 35.0)
+    centre_ratio = float(np.nanmean(ratios[centre_mask]))
+    band30_ratio = float(np.nanmean(ratios[band30_mask]))
+
+    fig, ax = plt.subplots(1, 1, figsize=(10, 4))
+    valid = ~np.isnan(ratios)
+    ax.plot(y_mm[valid], ratios[valid], color="C0",
+             label="recon-in-body / phantom-in-body")
+    ax.axhline(1.0, color="k", lw=0.6, alpha=0.5)
+    ax.axvspan(-10, 10, alpha=0.10, color="C2", label="central ±10 mm")
+    ax.axvspan(-35, -20, alpha=0.10, color="C3", label="extreme ±20-35 mm")
+    ax.axvspan(20, 35, alpha=0.10, color="C3")
+    ax.set_xlabel("axial position y [mm from mid-plane]")
+    ax.set_ylabel("FDK / phantom intensity ratio")
+    ax.set_title("Cone-beam attenuation along Digimouse long axis\n"
+                  "(auto-configured geometry, full mouse coverage)")
+    ax.legend(loc="lower center"); ax.grid(alpha=0.3); ax.set_ylim(0, 1.4)
+    plt.tight_layout()
+    plt.savefig(FIG_DIR / "03_digimouse_cone_profile.png", dpi=140, bbox_inches="tight")
+    plt.show()
+
+    print(f"central |y|<10 mm   mean ratio : {centre_ratio:.3f}   "
+          f"(perfect = 1.0)")
+    print(f"extreme |y|=20-35 mm mean ratio: {band30_ratio:.3f}   "
+          f"(cone-artefact dropoff = {(1-band30_ratio)*100:.1f} %)")
+    """),
+
+    md(r"""
+    Two things to read off the plot honestly:
+
+    - The central plateau sits very close to 1.0 — at $|y| < 10$ mm
+      the FDK intensity matches phantom on a per-slice basis (modulo
+      ringing). This is the regime where the FDK approximation is
+      effectively exact.
+    - At $|y| \approx 30$ mm (more than half-way out to the body
+      extremes) the ratio falls a few tens of percent. This is the
+      classical FDK cone-beam attenuation. The dropoff is **smooth**
+      — the algorithm has not broken, it is just operating outside
+      the regime where a single circular orbit can recover full
+      directional coverage.
+    - The extremes near $|y| > 40$ mm sit on noisy ratios because the
+      body silhouette there is small (head, tail) and the
+      denominator is dominated by a handful of voxels.
+
+    The earlier hand-tuned demo (Stage 3 commit) hid this by
+    truncating the long axis — it visually looked clean because the
+    artefact region had been amputated. Stage 3.5's lesson:
+    auto-config picks coverage over an aesthetically clean recon,
+    and surfaces the algorithm's real behaviour.
+    """),
+
+    md(r"""
     ## Summary
 
     - **FDK is 2-D FBP per detector row** plus a cosine pre-weight and
@@ -650,9 +773,12 @@ cells = [
       growing with $|z|$. On our uniform-cylinder test the central
       slab matches phantom mu within ~5 %; the edges show a few-percent
       dropoff. No catastrophic blowup.
-    - Digimouse recon at full resolution (0.1 mm voxel) shows spine,
-      ribs, and soft tissue at the right anatomical coordinates;
-      cone artefact softens off-central bone edges as expected.
+    - Digimouse recon uses ``suggest_cone_beam_geometry`` to derive
+      detector size, pitch, SAD/SDD, and n_views from object
+      dimensions and the Nyquist criterion (Stage 3.5). The resulting
+      detector covers the full mouse head-to-tail; the trade-off is a
+      smooth FDK cone-attenuation at the body extremes, quantified
+      above (central ≈ 1.0, $|y|=20$–35 mm down by tens of percent).
 
     Next: Notebook 04 builds **OSEM iterative reconstruction**, which
     closes the gap on low-count / sparse-view scans where FDK's noise
