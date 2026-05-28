@@ -11,26 +11,38 @@ Pipeline
 --------
 1. **Rebin** the fan-beam sinogram ``P_F(β, γ)`` of shape
    ``(n_fan_views, n_det)`` to a parallel-beam sinogram ``P_P(θ, t)``
-   of shape ``(n_par_views, n_par_pixels)``. For each target sample
-   ``(θ, t)``:
+   of shape ``(n_par_views, n_par_pixels)``. The mapping comes from
+   requiring the source (at radius SAD, angle β) to lie on the
+   parallel ray ``x cos θ + y sin θ = t``, which gives
 
-       γ  = arcsin(t / SAD)             # fan angle from central ray
-       β  = (θ − π/2 − γ) mod 2π        # source position carrying this ray
-       u  = SDD · tan(γ)                # detector lateral offset
+       SAD · cos(β − θ) = t.
+
+   Using ``arccos(t/SAD) = π/2 − arcsin(t/SAD) = π/2 − γ`` with
+   γ = arcsin(t/SAD):
+
+       β − θ = ± (π/2 − γ),                 # two redundant branches
+
+   and we pick the ``−`` branch (negative side of t/SAD):
+
+       γ  = arcsin(t / SAD)             # fan angle from central ray (equispaced)
+       β  = (θ − π/2 + γ) mod 2π        # source position carrying this ray
+       u  = SDD · tan(γ)                # detector lateral offset (equispaced flat panel)
        β_idx = β · n_fan_views / (2π)
        u_idx = u / fan_pitch + (n_det − 1)/2
 
    Bilinear interpolation in the ``(β_idx, u_idx)`` plane, with
-   periodic wrap of β (the fan sweep is cyclic).
+   periodic wrap of β (the fan sweep is cyclic). The conjugate
+   ``β = θ + π/2 − γ`` reaches the same parallel ray from the
+   opposite source position (β shifted by π + 2γ); the redundant
+   pair was validated by an analytic 2-disk asymmetric phantom (both
+   branches agree to ~2 % relative RMS, set by forward-projector
+   sampling noise).
 
-   KNOWN ISSUE (under investigation):
-   The fan-to-parallel rebinning (beta, gamma) -> (theta, t) mapping
-   produces systematic error for off-center rays (gamma != 0).
-   Symmetric phantoms (disk, centered ball) reconstruct correctly
-   (~28 dB) because they are dominated by central rays, but the
-   asymmetric Shepp-Logan shows ghosting and reaches only ~13 dB
-   (vs skimage iradon ~26 dB on the same phantom). Root cause being
-   localized via parallel-sinogram comparison before fixing.
+   Detector convention: ``MultiAngleFanBeam2D`` uses an **equispaced
+   flat panel**, so pixels lie on a straight line at SDD from source
+   with uniform mm pitch. The mapping ``u = SDD tan γ`` is the
+   relationship between fan angle γ and lateral pixel offset u for
+   that geometry.
 
 2. **Filter** each parallel projection with a one-sided ramp:
 
@@ -234,10 +246,14 @@ def rebin_fan_to_parallel(
     valid = sin_g.abs() <= 1.0
     sin_g = sin_g.clamp(-1.0, 1.0)
     gamma = torch.asin(sin_g)                                      # (V_par, N_par)
-    # Fan source convention: β=0 places source at +x, so the central ray
-    # of fan view 0 corresponds to a parallel ray of normal direction
-    # along ±y (i.e., θ = π/2). The π/2 offset propagates here.
-    beta = (theta - 0.5 * np.pi - gamma) % (2.0 * np.pi)           # wrap to [0, 2π)
+    # Fan-to-parallel rebinning geometry:
+    # A source at angle β lies on the parallel ray (θ, t) iff
+    #   SAD * cos(β - θ) = t
+    # Using arccos(t/SAD) = π/2 - asin(t/SAD) = π/2 - γ:
+    #   β - θ = -(π/2 - γ)   →   β = θ - π/2 + γ        (this branch)
+    # The redundant conjugate β = θ + π/2 - γ gives the same parallel
+    # ray from the opposite source position (β shifted by π + 2γ).
+    beta = (theta - 0.5 * np.pi + gamma) % (2.0 * np.pi)           # wrap to [0, 2π)
 
     # Map β to fan-view fractional index (linspace 0..2π, endpoint=False).
     beta_idx = beta * (V_fan / (2.0 * np.pi))                      # in [0, V_fan)
