@@ -1,0 +1,32 @@
+# Core scientific stack
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7
+scikit-image>=0.21
+
+# Interactive
+jupyter>=1.0
+tqdm>=4.65
+
+# NIST attenuation data fetcher (forwarded from upstream sim repo)
+requests>=2.31
+beautifulsoup4>=4.12
+
+# GPU backend for projection / reconstruction kernels.
+# Default PyPI wheel is CPU-only. For NVIDIA GPUs install the matching
+# CUDA wheel — see README "GPU Setup" section:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124  # CUDA 12.4
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128  # CUDA 12.8 (Blackwell sm_120)
+torch>=2.0
+
+# Real-human CT (Visible Human Project) loading — DICOM
+pydicom>=2.4
+
+# Optional NIfTI reading for VHP volumes
+nibabel>=5.1
+
+# Interactive recon GUI (Stage 6)
+streamlit>=1.30
+
+# Testing
+pytest>=7.4

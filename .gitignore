@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Large / licensed datasets — see data/*/README.md for download instructions
+data/digimouse/*.img
+data/digimouse/*.hdr
+data/vhp/*.dcm
+data/vhp/*.nii
+data/vhp/*.nii.gz
+data/vhp/dicom/
+
+# Generated outputs in results/figures/.
+# Default: exclude everything; whitelist only notebook deliverable figures
+# (01_*.png, 02_*.png, etc.). Debug / verification scratch figures with the
+# _smoke_*, _verify_*, _diag_* prefixes stay on disk for inspection but are
+# never committed.
+results/figures/*
+!results/figures/.gitkeep
+!results/figures/01_*.png
+!results/figures/02_*.png
+!results/figures/03_*.png
+!results/figures/04_*.png
+!results/figures/05_*.png
+!results/figures/06_*.png
+# Below lines are redundant with `results/figures/*` above but kept as an
+# explicit reminder of which debug-prefix patterns to never commit.
+results/figures/_smoke_*.png
+results/figures/_verify_*.png
+results/figures/_diag_*.png
+
+# Internal-only reference notes (CC scratchpad, not for public repo)
+reference_for_xray_ct.md
