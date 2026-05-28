@@ -11,31 +11,26 @@ Pipeline
 --------
 1. **Rebin** the fan-beam sinogram ``P_F(β, γ)`` of shape
    ``(n_fan_views, n_det)`` to a parallel-beam sinogram ``P_P(θ, t)``
-   of shape ``(n_par_views, n_par_pixels)``. The mapping comes from
-   requiring the fan source (at radius SAD, angle β) to sit on the
-   parallel ray ``x cos θ + y sin θ = t``:
+   of shape ``(n_par_views, n_par_pixels)``. For each target sample
+   ``(θ, t)``:
 
-       SAD · cos(β − θ) = t
-       ⇒  β − θ = ± arccos(t / SAD) = ± (π/2 − γ),    γ = arcsin(t/SAD)
-       ⇒  β = θ ± (π/2 − γ)                            (two redundant branches)
-
-   We pick the **+** branch, so
-
-       γ  = arcsin(t / SAD)
-       β  = (θ + π/2 − γ) mod 2π
-       u  = SDD · tan(γ)
+       γ  = arcsin(t / SAD)             # fan angle from central ray
+       β  = (θ − π/2 − γ) mod 2π        # source position carrying this ray
+       u  = SDD · tan(γ)                # detector lateral offset
        β_idx = β · n_fan_views / (2π)
        u_idx = u / fan_pitch + (n_det − 1)/2
 
    Bilinear interpolation in the ``(β_idx, u_idx)`` plane, with
-   periodic wrap of β. Note: a previous version of the code used
-   ``β = θ − π/2 − γ`` which happens to give the correct β for
-   γ = 0 but a wrong fan view for off-centre rays (γ ≠ 0). The error
-   manifested as horizontal stretching / shifted-ghost shadows in
-   the recon (PSNR ~13 dB on Shepp-Logan vs skimage's 26 dB on the
-   same data). Tracked down by checking the analytic constraint
-   ``SAD cos(β − θ) = t`` against the formula on a known off-centre
-   parallel ray (θ = 0, t = 128 mm).
+   periodic wrap of β (the fan sweep is cyclic).
+
+   KNOWN ISSUE (under investigation):
+   The fan-to-parallel rebinning (beta, gamma) -> (theta, t) mapping
+   produces systematic error for off-center rays (gamma != 0).
+   Symmetric phantoms (disk, centered ball) reconstruct correctly
+   (~28 dB) because they are dominated by central rays, but the
+   asymmetric Shepp-Logan shows ghosting and reaches only ~13 dB
+   (vs skimage iradon ~26 dB on the same phantom). Root cause being
+   localized via parallel-sinogram comparison before fixing.
 
 2. **Filter** each parallel projection with a one-sided ramp:
 
