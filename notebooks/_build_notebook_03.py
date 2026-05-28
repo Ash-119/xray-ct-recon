@@ -60,7 +60,7 @@ cells = [
     3. Filtered sinogram along the fan direction
     4. Mid-plane FDK ≈ 2-D FBP (validation)
     5. Cone artefact: axial profile of a uniform cylinder
-    6. Digimouse 3-D recon at downsample=2 (tri-planar slices)
+    6. Digimouse 3-D recon at full resolution (tri-planar slices)
     """),
 
     md(r"""
@@ -360,14 +360,21 @@ cells = [
     fbp_mid = fbp_2d(sino2d, geom2d, output_shape=mu_vol.shape[1:],
                       output_voxel_size_mm=0.6, filter="ram-lak")
 
+    # Axial slice shows (Ny, Nx). Aspect = voxel_y / voxel_x (here both
+    # 0.6 mm so 1.0, but set explicitly to guard against anisotropic
+    # voxels in future geometries).
+    vy, vx = geom.voxel_size_mm[1], geom.voxel_size_mm[2]
+    asp_ax = vy / vx
     fig, axes = plt.subplots(1, 3, figsize=(13, 4.5))
     dr = float(mu_vol[mid_z].max())
-    im0 = axes[0].imshow(fbp_mid, cmap="gray", origin="lower", vmin=0, vmax=dr)
+    im0 = axes[0].imshow(fbp_mid, cmap="gray", origin="lower", vmin=0, vmax=dr,
+                          aspect=asp_ax)
     axes[0].set_title("2-D fan-beam FBP\n(mid-plane slice)")
     axes[0].set_xticks([]); axes[0].set_yticks([])
     plt.colorbar(im0, ax=axes[0], fraction=0.045, pad=0.02)
 
-    im1 = axes[1].imshow(fdk_mid, cmap="gray", origin="lower", vmin=0, vmax=dr)
+    im1 = axes[1].imshow(fdk_mid, cmap="gray", origin="lower", vmin=0, vmax=dr,
+                          aspect=asp_ax)
     axes[1].set_title("3-D FDK central plane")
     axes[1].set_xticks([]); axes[1].set_yticks([])
     plt.colorbar(im1, ax=axes[1], fraction=0.045, pad=0.02)
@@ -375,7 +382,7 @@ cells = [
     diff = fdk_mid - fbp_mid
     dlim = float(np.percentile(np.abs(diff), 99))
     im2 = axes[2].imshow(diff, cmap="seismic", origin="lower",
-                          vmin=-dlim, vmax=dlim)
+                          vmin=-dlim, vmax=dlim, aspect=asp_ax)
     axes[2].set_title(f"FDK − FBP residual\nrange ±{dlim:.4f}")
     axes[2].set_xticks([]); axes[2].set_yticks([])
     plt.colorbar(im2, ax=axes[2], fraction=0.045, pad=0.02)
@@ -444,9 +451,13 @@ cells = [
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
 
+    # Sagittal shows (Nz, Ny). Aspect = voxel_z / voxel_y. Cylinder uses
+    # isotropic 1.0 mm voxel here, so 1.0; set explicitly for clarity.
+    vz_cyl, vy_cyl = g_cyl.voxel_size_mm[0], g_cyl.voxel_size_mm[1]
+    asp_sag_cyl = vz_cyl / vy_cyl
     sag_slice = recon_cyl[:, :, Ncyl // 2]
     im0 = axes[0].imshow(sag_slice, cmap="gray", origin="lower",
-                          vmin=0, vmax=1.2 * mu_cyl_val)
+                          vmin=0, vmax=1.2 * mu_cyl_val, aspect=asp_sag_cyl)
     axes[0].set_title("FDK recon — sagittal slice\n(uniform cylinder)")
     axes[0].set_xlabel("y [vox]"); axes[0].set_ylabel("z [vox]")
     plt.colorbar(im0, ax=axes[0], fraction=0.046, pad=0.02)
@@ -479,23 +490,23 @@ cells = [
     """),
 
     md(r"""
-    ## 6. Real anatomy: Digimouse 3-D FDK at downsample=2
+    ## 6. Real anatomy: Digimouse 3-D FDK at full resolution
 
-    The Digimouse atlas is a labelled 0.1 mm voxel mouse phantom. We
-    downsample to 0.2 mm (downsample=2) — a good balance between
-    visible bone / lung structure and manageable memory. Geometry is
-    micro-CT-scale (SAD = 200 mm, SDD = 300 mm), reusing the
-    Notebook 01 acquisition geometry. The rotation axis is **y**
-    because the mouse's long axis is stored along $y$ in this atlas
-    (so the orbit is around the body's long axis, like a clinical
-    axial CT).
+    The Digimouse atlas is a labelled 0.1 mm voxel mouse phantom
+    (shape $(208, 992, 380)$, ~80 M voxels). We reconstruct at full
+    resolution (downsample=1) — at this scale the consumer-GPU memory
+    budget is comfortable (~8 GB peak) and one full FDK pass completes
+    in ~15 s end-to-end. Geometry is micro-CT-scale (SAD = 200 mm,
+    SDD = 300 mm). The rotation axis is **y** because the mouse's
+    long axis is stored along $y$ in this atlas (so the orbit is
+    around the body's long axis, like a clinical axial CT).
     """),
 
     code(r"""
     if DEVICE == "cuda":
         torch.cuda.empty_cache()
 
-    ph_dm = load_digimouse(downsample=2)        # 0.2 mm voxel, ~10M voxels
+    ph_dm = load_digimouse(downsample=1)        # 0.1 mm voxel, ~80M voxels
     label_dm = ph_dm.label_volume
     mu_dm = digimouse_inflated_lung_mu_map(
         label_dm, energy_keV=80.0, organ_map=ph_dm.organ_map,
@@ -517,25 +528,34 @@ cells = [
           f"SAD={geom_dm.source_to_isocenter_mm} mm, SDD={geom_dm.source_to_detector_mm} mm")
 
     # view_chunk=2 + step_mm=0.4 keeps the per-chunk ray-position tensor
-    # well under the 16 GB consumer-GPU budget (positions_idx ≈ 2 GB at
-    # this setting, with comparable buffers for normalized / grid).
+    # well under the 16 GB consumer-GPU budget (positions_idx ≈ 1.3 GB
+    # at this setting; the volume itself is ~0.3 GB at full resolution).
+    if DEVICE == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     sino_dm = generate_sinogram_3d(mu_volume=mu_dm, geometry=geom_dm,
                                     backend="pytorch", view_chunk=2,
                                     step_mm=0.4)
     if DEVICE == "cuda":
         torch.cuda.synchronize()
-    print(f"Cone fwd proj: {time.perf_counter() - t0:.2f} s")
+    t_fwd = time.perf_counter() - t0
+    peak_fwd = torch.cuda.max_memory_allocated() / 1e9 if DEVICE == "cuda" else float("nan")
+    print(f"Cone fwd proj: {t_fwd:.2f} s   (GPU peak {peak_fwd:.2f} GB)")
     """),
 
     code(r"""
+    if DEVICE == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     recon_dm = fdk_3d(sino_dm, geom_dm, output_shape=mu_dm.shape,
                        output_voxel_size_mm=ph_dm.voxel_size_mm,
                        filter="hamming")        # Hamming softens hard label edges
     if DEVICE == "cuda":
         torch.cuda.synchronize()
-    print(f"FDK recon    : {time.perf_counter() - t0:.2f} s")
+    t_fdk = time.perf_counter() - t0
+    peak_fdk = torch.cuda.max_memory_allocated() / 1e9 if DEVICE == "cuda" else float("nan")
+    print(f"FDK recon    : {t_fdk:.2f} s   (GPU peak {peak_fdk:.2f} GB)")
+    print(f"TOTAL fwd+FDK: {t_fwd + t_fdk:.2f} s")
     print(f"Recon range  : [{recon_dm.min():.4f}, {recon_dm.max():.4f}] 1/cm "
           f"(phantom range was [{mu_dm.min():.3f}, {mu_dm.max():.3f}])")
     # Free GPU for plotting.
@@ -559,7 +579,17 @@ cells = [
     cz, cy, cx = Nz // 2, Ny // 2, Nx // 2
     dr = float(np.percentile(mu_dm, 99.5))      # bone-rim percentile
 
-    fig, axes = plt.subplots(2, 3, figsize=(14, 8))
+    # Aspect = (vertical-axis voxel size) / (horizontal-axis voxel size)
+    # for each ortho slice. Digimouse voxels are isotropic (0.1 mm in
+    # all three axes) so all ratios collapse to 1.0; computing from the
+    # geometry's voxel_size means anisotropic phantoms display correctly
+    # without any code change here.
+    vz, vy_dm, vx_dm = geom_dm.voxel_size_mm           # (z, y, x) per geometry convention
+    asp_axial    = vy_dm / vx_dm    # rows = y, cols = x
+    asp_coronal  = vz   / vx_dm    # rows = z, cols = x
+    asp_sagittal = vz   / vy_dm    # rows = z, cols = y
+
+    fig, axes = plt.subplots(2, 3, figsize=(16, 12))
     titles_top = [
         f"Phantom — axial (z={cz})",
         f"Phantom — coronal (y={cy})",
@@ -568,14 +598,15 @@ cells = [
     titles_bot = ["FDK recon — axial", "FDK recon — coronal", "FDK recon — sagittal"]
     slices_ph = [mu_dm[cz], mu_dm[:, cy, :], mu_dm[:, :, cx]]
     slices_rc = [recon_dm[cz], recon_dm[:, cy, :], recon_dm[:, :, cx]]
+    aspects   = [asp_axial, asp_coronal, asp_sagittal]
 
     for col in range(3):
         axes[0, col].imshow(slices_ph[col], cmap="gray", origin="lower",
-                             vmin=0, vmax=dr, aspect="auto")
+                             vmin=0, vmax=dr, aspect=aspects[col])
         axes[0, col].set_title(titles_top[col])
         axes[0, col].set_xticks([]); axes[0, col].set_yticks([])
         axes[1, col].imshow(slices_rc[col], cmap="gray", origin="lower",
-                             vmin=0, vmax=dr, aspect="auto")
+                             vmin=0, vmax=dr, aspect=aspects[col])
         axes[1, col].set_title(titles_bot[col])
         axes[1, col].set_xticks([]); axes[1, col].set_yticks([])
     plt.tight_layout()
@@ -619,7 +650,7 @@ cells = [
       growing with $|z|$. On our uniform-cylinder test the central
       slab matches phantom mu within ~5 %; the edges show a few-percent
       dropoff. No catastrophic blowup.
-    - Digimouse recon at downsample=2 (0.2 mm voxel) shows spine,
+    - Digimouse recon at full resolution (0.1 mm voxel) shows spine,
       ribs, and soft tissue at the right anatomical coordinates;
       cone artefact softens off-central bone edges as expected.
 
