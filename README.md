@@ -15,6 +15,22 @@ Work in progress. See `notebooks/` for a stage-by-stage walkthrough; this
 README will be filled in fully when the implementation reaches the
 benchmark stage.
 
+## Interactive demo
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Pick a phantom (Shepp-Logan, Derenzo, Digimouse mid-slice, VHP thorax
+mid-slice, or a uniform disk), an X-ray spectrum (mono or
+polychromatic), a view count, and a photon-dose level, then choose
+FBP or OSEM. See `src/streamlit_pipeline.py` for the backend glue and
+`tests/test_streamlit_pipeline.py` for the regression coverage. On
+first launch with Digimouse or VHP the 2-D mid-slice is parsed and
+cached to `results/intermediate/*.npz` (~30-60 s); subsequent loads
+are instant.
+
 ## Algorithms (planned)
 
 - **2D fan-beam FBP** with a hand-rolled Ram-Lak filter
