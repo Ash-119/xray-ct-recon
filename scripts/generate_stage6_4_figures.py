@@ -138,15 +138,17 @@ def main() -> None:
           f"GPU peak {peak2:.2f} GB", flush=True)
 
     vmax_m = float(drrs_multi.max())
-    fig, axes = plt.subplots(2, 4, figsize=(16, 12))
+    # hspace=0.35 (vs default 0.2) + per-axis pad=12 prevents the bottom
+    # row's images from clipping into the top row's angle labels.
+    fig, axes = plt.subplots(2, 4, figsize=(16, 12),
+                              gridspec_kw={"hspace": 0.35})
     for i, ax in enumerate(axes.flat):
         ax.imshow(drrs_multi[i], cmap="gray_r", origin="lower",
                    aspect="equal", vmin=0, vmax=vmax_m)
-        ax.set_title(f"angle = {np.degrees(angles[i]):.0f}°")
+        ax.set_title(f"angle = {np.degrees(angles[i]):.0f}°", pad=12)
         ax.axis("off")
     plt.suptitle("Eight-angle DRR montage — what each CBCT view sees",
                   fontsize=14, y=1.02)
-    plt.tight_layout()
     out_multi = fig_dir / "06_vhp_drr_multi_angle.png"
     plt.savefig(out_multi, dpi=140, bbox_inches="tight")
     plt.close(fig)
