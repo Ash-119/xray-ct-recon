@@ -26,9 +26,11 @@ Thumbs.db
 data/digimouse/*.img
 data/digimouse/*.hdr
 data/vhp/*.dcm
+data/vhp/**/*.dcm
 data/vhp/*.nii
 data/vhp/*.nii.gz
 data/vhp/dicom/
+data/vhp/*/
 
 # Generated outputs in results/figures/.
 # Default: exclude everything; whitelist only notebook deliverable figures
