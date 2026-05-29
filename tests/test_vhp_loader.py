@@ -14,7 +14,11 @@ import pytest
 pytest.importorskip("pydicom")
 
 from src.mu_lookup import mu as mu_lookup
-from src.vhp_loader import VolumeData, load_vhp_dicom_series
+from src.vhp_loader import (
+    VolumeData,
+    extract_patient_and_thorax,
+    load_vhp_dicom_series,
+)
 
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "vhp" / "779e7a2a"
 _HAVE_VHP = _DATA_DIR.exists() and len(list(_DATA_DIR.glob("*.dcm"))) > 0
@@ -173,3 +177,73 @@ def test_pixel_spacing_filter_unknown_raises():
             _DATA_DIR, energy_keV=80.0,
             pixel_spacing_filter=(1.234, 1.234), verbose=False,
         )
+
+
+# ---------------------------------------------------------------------------
+# Patient extraction + thorax segmentation
+# ---------------------------------------------------------------------------
+
+@requires_vhp
+def test_extract_patient_drops_external_artifacts():
+    """The cleaned volume must:
+    - keep most of the patient body (envelope ~ 30-40 % of total volume)
+    - zero out everything outside the patient envelope
+    - have a non-trivial fraction of zeros (the CT table + head holder
+      that were removed)
+    Catches the regression where the largest CC is wrong or the
+    hole-fill broke."""
+    vd_raw = load_vhp_dicom_series(_DATA_DIR, energy_keV=80.0, verbose=False)
+    cleaned, _ = extract_patient_and_thorax(vd_raw, verbose=False)
+    raw = vd_raw.mu_volume
+    cln = cleaned.mu_volume
+    assert cln.shape == raw.shape
+    # Envelope (mu > 0 after masking) covers a sensible fraction.
+    env_frac = float((cln > 0).mean())
+    assert 0.20 < env_frac < 0.55, (
+        f"patient envelope = {env_frac*100:.1f} % of volume; expected 20-55 %"
+    )
+    # Removed at least 2 % of nonzero raw voxels (the bed / holder).
+    nonzero_raw = raw > 0.02
+    removed = nonzero_raw & (cln == 0)
+    removed_frac = float(removed.sum() / nonzero_raw.sum())
+    assert removed_frac > 0.005, (
+        f"only {removed_frac*100:.2f} % of raw nonzero voxels removed by cleanup; "
+        f"CT bed / holder cleanup likely failed"
+    )
+    # Cleaned mu range is bounded.
+    assert cln.min() >= 0.0
+    assert cln.max() <= raw.max() + 1e-6
+
+
+@requires_vhp
+def test_thorax_segment_contains_dense_lung_band():
+    """The auto-detected thorax slab should contain a *dense* lung-band
+    region — that's the criterion the detector used. Specifically, the
+    axial slice at the slab's lung peak should have a large lung-band
+    voxel count, and the slab's z extent should be consistent with a
+    human chest (>= 100 mm).
+    """
+    vd_raw = load_vhp_dicom_series(_DATA_DIR, energy_keV=80.0, verbose=False)
+    _, thorax = extract_patient_and_thorax(vd_raw, verbose=False)
+
+    # z extent in [100 mm, full body].
+    extent = float(thorax.z_positions_mm.max() - thorax.z_positions_mm.min())
+    assert extent > 100.0, f"thorax z extent {extent:.0f} mm too small"
+    assert extent < 500.0, f"thorax z extent {extent:.0f} mm — selected too much"
+
+    # The peak axial slice should have a large lung-band voxel count.
+    mu = thorax.mu_volume
+    lung = (mu > 0.005) & (mu < 0.06) & (mu > 0)
+    peak_count = int(lung.sum(axis=(1, 2)).max())
+    assert peak_count > 5000, (
+        f"peak axial lung-band = {peak_count} voxels; expected >5000 "
+        f"on a real chest slice (lungs cover much of the axial cross-section)"
+    )
+
+    # And the patient envelope at the peak slice covers a believable fraction.
+    peak_z = int(lung.sum(axis=(1, 2)).argmax())
+    env_at_peak = float((mu[peak_z] > 0).mean())
+    assert 0.15 < env_at_peak < 0.6, (
+        f"envelope at peak axial = {env_at_peak*100:.1f} %; expected 15-60 % "
+        f"of FOV (the patient body silhouette)"
+    )

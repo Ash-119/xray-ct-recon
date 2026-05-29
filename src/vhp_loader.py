@@ -251,3 +251,163 @@ def load_vhp_dicom_series(
         source_dir=dicom_dir,
         energy_keV=float(energy_keV),
     )
+
+
+# ---------------------------------------------------------------------------
+# Patient extraction + thorax auto-segmentation
+# ---------------------------------------------------------------------------
+
+def extract_patient_and_thorax(
+    volume_data: VolumeData,
+    mu_threshold: float = 0.08,
+    lung_band_mu: Tuple[float, float] = (0.005, 0.06),
+    lung_peak_fraction: float = 0.30,
+    margin_slices: int = 15,
+    verbose: bool = True,
+) -> Tuple[VolumeData, VolumeData]:
+    """Clean non-anatomical objects + auto-segment the thorax.
+
+    Step 1 — patient extraction
+        Threshold the volume at ``mu > mu_threshold`` (default 0.08
+        1/cm). The threshold sits **above the CT head-holder foam
+        density** (~0.03 1/cm) and **above the lung tissue density**
+        (~0.02-0.05) but well below soft tissue (~0.18) and bone
+        (~0.30+). This separation matters: at 0.02 1/cm the threshold
+        captures the foam holder as part of the "patient" component,
+        and then the (correct) hole-fill leaves the foam attached to
+        the head as a horizontal "wing" silhouette whose low-density
+        lung-like mu confuses the thorax detector. At 0.08 1/cm the
+        threshold picks up only soft tissue + bone, and the foam
+        falls outside the binary mask entirely.
+
+        Run a 3-D connected-component analysis (6-connectivity) on
+        the binary mask; the largest component is the patient body,
+        all smaller components (CT table / bed, head-holder bone-
+        analog structures, isolated noise) are dropped.
+
+        The patient binary mask is then **3-D hole-filled** so that
+        interior air cavities (lungs, GI tract, sinuses) remain part
+        of the patient envelope — outside the envelope, ``mu`` is
+        forced to zero; inside the envelope, the original values
+        (including low-mu lung air) are preserved.
+
+    Step 2 — thorax segmentation
+        Compute per-axial-slice ``lung-band`` voxel count = number of
+        voxels in the slice with ``mu`` in ``lung_band_mu`` AND inside
+        the patient envelope. This profile peaks sharply in the chest
+        because (a) full-cross-section lung gas dominates lung-band
+        mu, (b) elsewhere only sparse natural air pockets contribute.
+        Pick the contiguous z range where the lung-band count exceeds
+        ``lung_peak_fraction * peak`` and extend by ``margin_slices``
+        on each side to cover the upper-abdomen / lower-neck
+        transitions.
+
+    Parameters
+    ----------
+    volume_data : VolumeData
+        Output of :func:`load_vhp_dicom_series`.
+    mu_threshold : float, default 0.02
+        Patient-vs-air binary threshold for the CC step.
+    lung_band_mu : (lo, hi), default (0.005, 0.06)
+        mu range counted as "lung-like" for the thorax detector.
+    lung_peak_fraction : float, default 0.30
+        Threshold on the per-z lung-band profile as a fraction of its
+        peak. The contiguous z range above this fraction defines the
+        thorax core; ``margin_slices`` extends it on each side.
+    margin_slices : int, default 15
+        Z slices added top and bottom of the detected thorax core.
+        At default 3 mm spacing this is ±45 mm of buffer, plenty to
+        capture lung apex and diaphragm transitions.
+    verbose : bool, default True
+        Print a summary of CC sizes + the chosen thorax range.
+
+    Returns
+    -------
+    cleaned : VolumeData
+        Full-extent volume with non-patient voxels set to 0. Same
+        shape and voxel size as the input.
+    thorax : VolumeData
+        Sub-volume cropped to the auto-detected thorax z range; same
+        in-plane shape, fewer slices.
+    """
+    from scipy import ndimage as ndi
+    mu = volume_data.mu_volume
+    Nz, Ny, Nx = mu.shape
+
+    # --- Step 1: patient extraction via CC + 3-D hole fill.
+    binary = mu > mu_threshold
+    labeled, n_comp = ndi.label(binary, structure=ndi.generate_binary_structure(3, 1))
+    if n_comp == 0:
+        raise RuntimeError(
+            f"no connected components at mu > {mu_threshold}; "
+            "volume appears empty"
+        )
+    sizes = ndi.sum(binary, labeled, range(1, n_comp + 1)).astype(np.int64)
+    biggest = int(np.argmax(sizes)) + 1
+    biggest_size = int(sizes[biggest - 1])
+    patient_solid = labeled == biggest
+    # Fill 3-D interior voids (lungs, GI gas) so the patient envelope
+    # covers the whole cross-section of the body.
+    patient_envelope = ndi.binary_fill_holes(patient_solid)
+
+    cleaned_mu = mu * patient_envelope
+    cleaned = VolumeData(
+        mu_volume=cleaned_mu.astype(np.float32),
+        voxel_size_mm=volume_data.voxel_size_mm,
+        z_positions_mm=volume_data.z_positions_mm,
+        source_dir=volume_data.source_dir,
+        energy_keV=volume_data.energy_keV,
+    )
+
+    if verbose:
+        biggest_pct = 100.0 * biggest_size / int(binary.sum())
+        env_size = int(patient_envelope.sum())
+        print(f"extract_patient: {n_comp} CCs at mu > {mu_threshold:.3f}")
+        print(f"   biggest CC (patient solid) = {biggest_size:,} voxels "
+              f"({biggest_pct:.1f} % of mu>thr); after 3-D hole fill "
+              f"= {env_size:,} voxels  ({100.0*env_size/mu.size:.1f} % of vol)")
+
+    # --- Step 2: thorax auto-segmentation via lung-band profile.
+    lo, hi = lung_band_mu
+    lung_mask = (cleaned_mu > lo) & (cleaned_mu < hi) & patient_envelope
+    lung_per_z = lung_mask.sum(axis=(1, 2))
+    peak = int(lung_per_z.max())
+    if peak == 0:
+        raise RuntimeError(
+            "no lung-band voxels found; lung_band_mu may be wrong"
+        )
+    above = lung_per_z >= int(lung_peak_fraction * peak)
+    # Largest contiguous True run.
+    runs = []
+    i = 0
+    while i < Nz:
+        if not above[i]:
+            i += 1; continue
+        j = i
+        while j < Nz and above[j]:
+            j += 1
+        runs.append((i, j - 1))
+        i = j
+    core_lo, core_hi = max(runs, key=lambda r: r[1] - r[0])
+    z_lo = max(0, core_lo - margin_slices)
+    z_hi = min(Nz - 1, core_hi + margin_slices)
+
+    if verbose:
+        z_mm = volume_data.z_positions_mm
+        print(f"thorax detection: lung peak = {peak:,} voxels at slice "
+              f"{np.argmax(lung_per_z)} (z={z_mm[np.argmax(lung_per_z)]:.0f} mm)")
+        print(f"   core (lung > {lung_peak_fraction:.0%} peak): "
+              f"slices [{core_lo}, {core_hi}]  z=[{z_mm[core_lo]:.0f}, {z_mm[core_hi]:.0f}] mm")
+        print(f"   + margin {margin_slices} slices each side -> "
+              f"thorax slices [{z_lo}, {z_hi}]  ({z_hi - z_lo + 1} slices, "
+              f"{z_mm[z_lo]:.0f} -> {z_mm[z_hi]:.0f} mm, "
+              f"{z_mm[z_hi] - z_mm[z_lo]:.0f} mm extent)")
+
+    thorax = VolumeData(
+        mu_volume=cleaned_mu[z_lo: z_hi + 1].astype(np.float32),
+        voxel_size_mm=volume_data.voxel_size_mm,
+        z_positions_mm=volume_data.z_positions_mm[z_lo: z_hi + 1].copy(),
+        source_dir=volume_data.source_dir,
+        energy_keV=volume_data.energy_keV,
+    )
+    return cleaned, thorax
