@@ -484,9 +484,21 @@ def osem_3d(
     # (line-integral residual μ·cm → per-unit-length residual μ); same
     # role as in :func:`osem_2d`.
     ones_vol = torch.ones((Nz, Ny, Nx), device=device, dtype=torch.float32)
+    # ray_lengths clamp floor = 0.1 cm (= 1 mm). In cone-beam geometry,
+    # grazing rays at the edge of the detector intersect the volume for
+    # only a few microns. The original 1e-6 cm floor (~1e-5 mm) meant
+    # dividing the row residual by such a tiny length produced an
+    # astronomical update on the few voxels the grazing ray touched,
+    # causing divergence (e.g. VHP thorax with clinical FOV: mu blew up
+    # to >1000 after 12 iterations vs phantom max ~0.5). A 0.1 cm floor
+    # enforces the physical interpretation that rays traversing less
+    # than 1 mm of the volume are effectively grazing and should not
+    # contribute meaningfully to the update. This does not affect 2-D
+    # parallel-beam OSEM above (rebinned parallel rays are full volume
+    # diameters, ~30 cm, far above the floor).
     ray_lengths = geometry.line_integral_torch(
         ones_vol, step_mm=step_mm, view_chunk=view_chunk_forward,
-    ).clamp_(min=1e-6)                                       # (V, n_row, n_col)
+    ).clamp_(min=0.1)                                        # (V, n_row, n_col)
     del ones_vol
 
     # Per-subset sensitivity = back projection of W_s 1.

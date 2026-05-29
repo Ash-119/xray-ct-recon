@@ -51,5 +51,8 @@ results/figures/_smoke_*.png
 results/figures/_verify_*.png
 results/figures/_diag_*.png
 
+# Intermediate cache (cone-beam sinos + recons, MB-sized .npy files)
+results/intermediate/
+
 # Internal-only reference notes (CC scratchpad, not for public repo)
 reference_for_xray_ct.md

@@ -286,3 +286,66 @@ def test_osem_3d_smoke():
     assert (diffs > 0).all(), (
         f"OSEM3D PSNR not monotonic over iters 1-3: {psnrs}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 7) 3-D OSEM grazing-ray divergence guard
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not _HAVE_CUDA, reason="3-D OSEM is too slow without CUDA")
+def test_osem_3d_grazing_ray_no_divergence():
+    """Regression test for grazing-ray divergence in 3-D OSEM cone-beam.
+
+    Builds a thorax-like geometry: an elongated 256 mm-wide phantom at
+    clinical FOV (SAD=600, SDD=1000, det pitch 2.4 mm × 512 cols → iso
+    FOV ~740 mm). Most edge cone rays only graze the phantom for a few
+    mm; with the pre-fix ``ray_lengths.clamp_(min=1e-6 cm)`` floor, the
+    row-normalised residual ``r / ray_length`` becomes astronomical on
+    those rays, and mu explodes — VHP thorax showed max mu ~1000 after
+    12 iterations vs phantom max 0.5.
+
+    Post-fix ``clamp_(min=0.1 cm = 1 mm)``: grazing rays contribute
+    nothing meaningful and OSEM stays in the physical range. The
+    assertion is loose (5 × phantom mu) — divergence overshoots by
+    orders of magnitude when it happens, so even 5× is far above
+    a successful run.
+    """
+    torch.cuda.empty_cache()
+    # Phantom: thorax-aspect-ratio elongated volume, 256 mm wide.
+    Nz, Ny, Nx = 32, 256, 256
+    z, y, x = np.meshgrid(np.arange(Nz), np.arange(Ny), np.arange(Nx), indexing="ij")
+    cy, cx = (Ny - 1) / 2, (Nx - 1) / 2
+    # Soft tissue ellipsoid + a small bone-density insert at the periphery.
+    r2 = ((y - cy) / 90) ** 2 + ((x - cx) / 70) ** 2
+    mu = np.where(r2 <= 1.0, 0.18, 0.0).astype(np.float32)
+    mu[((y - cy + 70) ** 2 + (x - cx - 30) ** 2) <= 8 ** 2] = 0.40
+
+    g = MultiAngleConeBeam3D(
+        volume_shape=mu.shape, voxel_size_mm=1.0,
+        n_views=180, detector_shape=(64, 256), detector_pixel_size_mm=2.4,
+        source_to_isocenter_mm=600.0, source_to_detector_mm=1000.0,
+        rotation_axis="z",
+    )
+    # FOV check: iso-plane FOV is bigger than phantom → grazing cone rays exist.
+    M = g.source_to_detector_mm / g.source_to_isocenter_mm
+    iso_fov_mm = g.detector_shape[1] * g.detector_pixel_size_mm / M
+    phantom_diam_mm = max(Ny, Nx) * 1.0
+    assert iso_fov_mm > 1.3 * phantom_diam_mm, (
+        f"this regression test needs FOV ({iso_fov_mm:.0f}) bigger than "
+        f"1.3 × phantom ({phantom_diam_mm:.0f}) to expose grazing rays"
+    )
+
+    sino = generate_sinogram_3d(mu_volume=mu, geometry=g, backend="pytorch",
+                                 view_chunk=2, step_mm=1.0)
+    rec, _ = osem_3d(
+        sino, g, n_subsets=3, n_iterations=5,
+        relaxation=1.0, weighted=True, tv_lambda=0.0,
+        step_mm=1.0, view_chunk_forward=2, verbose=False,
+    )
+    rec_max = float(rec.max())
+    phantom_max = float(mu.max())
+    assert rec_max < 5.0 * phantom_max, (
+        f"OSEM3D max recon mu = {rec_max:.4f} > 5 * phantom max {phantom_max:.4f} "
+        f"— grazing-ray divergence; revert ray_lengths clamp_(min=...) > 0.1 cm "
+        f"only after re-validating on real CT geometry"
+    )
