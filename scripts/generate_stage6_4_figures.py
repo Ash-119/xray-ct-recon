@@ -91,14 +91,20 @@ def main() -> None:
           flush=True)
 
     # Main AP + lateral figure.
+    # origin='lower' is required for radiological head-up display: the
+    # detector v-axis is +z (det_v = (1,0,0) in MultiAngleConeBeam3D
+    # with rotation_axis='z'), so row 0 = most-negative z-offset = inferior
+    # = feet. Matplotlib's default origin='upper' would put feet at the
+    # top of the image; 'lower' places row 0 at the bottom and the
+    # superior end at the top, matching the DICOM HFS convention.
     vmax = float(max(drr_ap.max(), drr_lat.max()))
     fig, axes = plt.subplots(1, 2, figsize=(11, 11))
-    axes[0].imshow(drr_ap, cmap="gray_r", origin="upper",
+    axes[0].imshow(drr_ap, cmap="gray_r", origin="lower",
                     aspect="equal", vmin=0, vmax=vmax)
     axes[0].set_title("AP / PA DRR\n(source angle = pi/2, source on +y)\n"
                        "clavicle (top) -> upper thigh (bottom)")
     axes[0].axis("off")
-    axes[1].imshow(drr_lat, cmap="gray_r", origin="upper",
+    axes[1].imshow(drr_lat, cmap="gray_r", origin="lower",
                     aspect="equal", vmin=0, vmax=vmax)
     axes[1].set_title("Lateral DRR\n(source angle = 0, source on +x)\n"
                        "spine in centre column, ribs cross-sectioned")
@@ -134,7 +140,7 @@ def main() -> None:
     vmax_m = float(drrs_multi.max())
     fig, axes = plt.subplots(2, 4, figsize=(16, 12))
     for i, ax in enumerate(axes.flat):
-        ax.imshow(drrs_multi[i], cmap="gray_r", origin="upper",
+        ax.imshow(drrs_multi[i], cmap="gray_r", origin="lower",
                    aspect="equal", vmin=0, vmax=vmax_m)
         ax.set_title(f"angle = {np.degrees(angles[i]):.0f}°")
         ax.axis("off")
