@@ -128,6 +128,22 @@ with st.sidebar:
         "Run reconstruction", type="primary", use_container_width=True,
     )
 
+    st.divider()
+    st.header("Single-view explorer")
+    st.markdown(
+        "Drag the slider and re-render to see what each X-ray "
+        "projection looks like from different source angles — this is "
+        "what the detector records before reconstruction. The view is "
+        "plucked from the last computed sinogram (no extra forward "
+        "projection), so **Run reconstruction first**."
+    )
+    explorer_angle = st.slider(
+        "Source angle (degrees)", 0, 359, 0, key="explorer_angle",
+    )
+    explorer_clicked = st.button(
+        "Render this view", use_container_width=True,
+    )
+
 # ---------------------------------------------------------------------------
 # Main panel — display latest run from session_state
 # ---------------------------------------------------------------------------
@@ -244,3 +260,68 @@ else:
             f"TV = {result['osem_tv']}"
         )
     st.caption(" | ".join(summary_bits))
+
+
+# ---------------------------------------------------------------------------
+# Single-view explorer (sidebar slider + this section)
+# ---------------------------------------------------------------------------
+
+if explorer_clicked:
+    if result is None:
+        st.warning(
+            "Run a reconstruction first — angle exploration plucks "
+            "from the last sinogram."
+        )
+    else:
+        sino = result["sinogram"]
+        n_views = sino.shape[0]
+        # Geometry uses angles_rad = linspace(0, 2pi, n_views,
+        # endpoint=False), so angle_deg = 360 * idx / n_views.
+        idx = int(round(explorer_angle / 360.0 * n_views)) % n_views
+        actual_angle = 360.0 * idx / n_views
+        st.session_state["explorer_result"] = {
+            "phantom": result["phantom"],
+            "sinogram": sino,
+            "row_idx": idx,
+            "angle_deg": actual_angle,
+            "voxel_size_mm": result["voxel_size_mm"],
+            "phantom_name": result["phantom_name"],
+            "n_views": n_views,
+        }
+
+exp = st.session_state.get("explorer_result")
+if exp is not None:
+    st.divider()
+    st.subheader(
+        f"Single-view explorer — source angle "
+        f"{exp['angle_deg']:.1f}° (sinogram row {exp['row_idx']} / "
+        f"{exp['n_views']})"
+    )
+    sino_exp = exp["sinogram"]
+    row = sino_exp[exp["row_idx"]]
+    vy, vx = exp["voxel_size_mm"]
+    asp_img = vy / vx
+    phantom_exp = exp["phantom"]
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    axes[0].imshow(
+        phantom_exp, cmap="gray", origin="lower", aspect=asp_img,
+        vmin=0.0,
+        vmax=float(np.percentile(phantom_exp, 99.5)) or 1.0,
+    )
+    axes[0].set_title(f"Phantom (reference)\n{exp['phantom_name']}")
+    axes[0].axis("off")
+
+    axes[1].plot(row, color="C0", lw=1.2)
+    axes[1].axhline(0, color="k", lw=0.4, alpha=0.4)
+    axes[1].set_xlabel("detector pixel")
+    axes[1].set_ylabel("line integral (-ln I/I0)")
+    axes[1].set_title(
+        f"Detector readout at {exp['angle_deg']:.1f}°\n"
+        f"(one row of the {exp['n_views']}-view sinogram)"
+    )
+    axes[1].grid(alpha=0.3)
+
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)

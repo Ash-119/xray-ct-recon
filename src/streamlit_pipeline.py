@@ -160,9 +160,13 @@ def _load_digimouse_2d() -> dict:
     data = np.load(cache, allow_pickle=False)
     organ_map_raw = json.loads(str(data["organ_map_json"]))
     organ_map = {int(k): v for k, v in organ_map_raw.items()}
+    # Flip y at load so ``imshow(origin='lower')`` shows the head at the
+    # top (the Digimouse atlas stores y=0 at the head end; without this
+    # flip the mouse appears upside-down in the demo).
+    label_2d = data["label_2d"][::-1].copy().astype(np.uint8)
     return {
         "name": "digimouse",
-        "label_2d": data["label_2d"].astype(np.uint8),
+        "label_2d": label_2d,
         "voxel_size_mm_2d": tuple(float(v) for v in data["voxel_size_mm_2d"]),
         "organ_map": organ_map,
     }
@@ -188,9 +192,14 @@ def _load_vhp_thorax_2d() -> dict:
     if not cache.exists():
         _build_vhp_thorax_2d_cache(cache)
     data = np.load(cache)
+    # DICOM HFS stores y increasing toward the posterior. With
+    # ``imshow(origin='lower')`` the un-flipped slice would put anterior
+    # at the bottom — the opposite of the radiological convention.
+    # Flip y so the anterior is at the top.
+    mu_2d = data["mu_2d"][::-1].copy().astype(np.float32)
     return {
         "name": "vhp_thorax",
-        "mu_2d": data["mu_2d"].astype(np.float32),
+        "mu_2d": mu_2d,
         "voxel_size_mm_2d": tuple(float(v) for v in data["voxel_size_mm_2d"]),
         "ref_energy_keV": float(data["ref_energy_keV"]),
     }
