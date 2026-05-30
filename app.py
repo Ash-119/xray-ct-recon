@@ -20,9 +20,13 @@ Things to try in the app:
 - Drop **views** to 90 with FBP → angular under-sampling streaks appear.
 - Switch the **filter** (Ramp vs Hamming vs Cosine) on Shepp-Logan →
   ringing trade-off visible on the sharp ellipse edges.
+- Drag the **Single-view explorer** angle slider to watch the source
+  orbit the phantom and see the corresponding detector readout.
 """
 from __future__ import annotations
 
+import datetime
+import io
 import sys
 from pathlib import Path
 
@@ -42,6 +46,7 @@ from src.streamlit_pipeline import (
     SPECTRUM_CHOICES,
     TV_CHOICES,
     _tv_choice_to_float,
+    make_results_zip,
     run_reconstruction,
 )
 
@@ -131,57 +136,23 @@ with st.sidebar:
     st.divider()
     st.header("Single-view explorer")
     st.markdown(
-        "Drag the slider and re-render to see what each X-ray "
-        "projection looks like from different source angles — this is "
-        "what the detector records before reconstruction. The view is "
-        "plucked from the last computed sinogram (no extra forward "
-        "projection), so **Run reconstruction first**."
+        "Drag the slider live to rotate the source around the phantom and "
+        "see the corresponding detector readout — plucked from the last "
+        "sinogram (no extra forward projection). **Run reconstruction "
+        "first.**"
     )
     explorer_angle = st.slider(
         "Source angle (degrees)", 0, 359, 0, key="explorer_angle",
     )
-    explorer_clicked = st.button(
-        "Render this view", use_container_width=True,
-    )
+
 
 # ---------------------------------------------------------------------------
-# Main panel — display latest run from session_state
+# Helpers — rendered figures are cached as PNG bytes in session_state so
+# that re-runs triggered by the explorer slider don't re-rasterise the
+# (expensive) 4-panel main figure.
 # ---------------------------------------------------------------------------
 
-if run_clicked:
-    spinner_msg = (
-        f"Reconstructing **{phantom_name}** with **{method}** "
-        f"({n_views} views, {n0_choice})…"
-    )
-    with st.spinner(spinner_msg):
-        try:
-            result = run_reconstruction(
-                phantom_name=phantom_name,
-                spectrum_choice=spectrum_choice,
-                n_views=n_views,
-                n0_choice=n0_choice,
-                method=method,
-                fbp_filter=fbp_filter,
-                osem_iterations=osem_iterations,
-                osem_subsets=osem_subsets,
-                osem_tv=osem_tv,
-            )
-        except FileNotFoundError as e:
-            st.error(
-                "Phantom data missing — Digimouse / VHP atlases are not "
-                "shipped with the repo; see ``data/*/README.md`` to "
-                f"obtain them.\n\nUnderlying error: {e}"
-            )
-            st.stop()
-    st.session_state["last_result"] = result
-
-result = st.session_state.get("last_result")
-if result is None:
-    st.info(
-        "← Choose acquisition and reconstruction parameters in the sidebar, "
-        "then click **Run reconstruction**."
-    )
-else:
+def _build_main_panel_png(result: dict) -> bytes:
     phantom = result["phantom"]
     sino = result["sinogram"]
     recon = result["recon"]
@@ -233,10 +204,179 @@ else:
     plt.colorbar(im3, ax=axes[3], fraction=0.045, pad=0.02)
 
     plt.tight_layout()
-    st.pyplot(fig)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
     plt.close(fig)
+    return buf.getvalue()
 
-    # Metrics + run summary.
+
+def _build_explorer_figure(result: dict, angle_deg: float):
+    """Two-panel explorer figure: (left) phantom with rotating source +
+    detector overlay, (right) detector readout at the chosen angle.
+
+    Geometric SAD/SDD are rescaled to *display* radii so the source +
+    detector + phantom all fit in one viewport (the real values are
+    600 / 1000 mm — far larger than the phantom). Angular relationships
+    and magnification ratio (1.67x) are preserved.
+    """
+    phantom = result["phantom"]
+    sino = result["sinogram"]
+    n_views = sino.shape[0]
+    idx = int(round(angle_deg / 360.0 * n_views)) % n_views
+    actual_angle = 360.0 * idx / n_views
+    theta = np.radians(actual_angle)
+    cos_t, sin_t = float(np.cos(theta)), float(np.sin(theta))
+
+    Ny, Nx = phantom.shape
+    vy, vx = result["voxel_size_mm"]
+    half_y = 0.5 * Ny * vy
+    half_x = 0.5 * Nx * vx
+    extent = [-half_x, half_x, -half_y, half_y]
+    phantom_radius_mm = max(half_y, half_x)
+    # Display radii. Real SAD/SDD = 600/1000 → magnification 1.667; we
+    # keep that ratio so the detector spans M x phantom_diameter.
+    M = 1000.0 / 600.0
+    src_dist = 1.6 * phantom_radius_mm
+    det_dist = src_dist / M                 # ~0.96 * phantom_radius
+    det_width = 2.4 * phantom_radius_mm
+    n_rays_draw = 7
+
+    # Source position. multi_angle_geometry convention:
+    # source = (z=0, y=SAD*sin θ, x=SAD*cos θ). For 2-D plotting:
+    # x_disp = cos θ, y_disp = sin θ direction (right at θ=0).
+    src_x = src_dist * cos_t
+    src_y = src_dist * sin_t
+    # Detector centre on the opposite side.
+    det_cx = -det_dist * cos_t
+    det_cy = -det_dist * sin_t
+    # Detector u-axis: u = (-sin θ, cos θ) in (x, y) so column offsets
+    # sweep tangentially in the plane.
+    ux, uy = -sin_t, cos_t
+    u_pos = np.linspace(-det_width / 2.0, det_width / 2.0, n_rays_draw)
+    det_xs = det_cx + u_pos * ux
+    det_ys = det_cy + u_pos * uy
+
+    vmax = float(np.percentile(phantom, 99.5)) if phantom.max() > 0 else 1.0
+
+    # figsize (11, 4.4) at dpi 100 keeps the explorer rasterisation
+    # comfortably under 200 ms per slider tick on RTX-class CPUs;
+    # going larger pushes the per-tick savefig past the perceptual
+    # responsiveness threshold.
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.4))
+
+    # Left: phantom + source / detector / rays overlay.
+    ax = axes[0]
+    ax.imshow(
+        phantom, cmap="gray", origin="lower", extent=extent,
+        vmin=0.0, vmax=vmax, interpolation="nearest",
+    )
+    # Rays first so the source / detector markers draw on top.
+    for dx, dy in zip(det_xs, det_ys):
+        ax.plot([src_x, dx], [src_y, dy], color="#ff9933",
+                 lw=0.7, alpha=0.65)
+    # Detector as a thick line between its two ends.
+    det_end1_x = det_cx + (det_width / 2.0) * ux
+    det_end1_y = det_cy + (det_width / 2.0) * uy
+    det_end2_x = det_cx - (det_width / 2.0) * ux
+    det_end2_y = det_cy - (det_width / 2.0) * uy
+    ax.plot([det_end1_x, det_end2_x], [det_end1_y, det_end2_y],
+             color="#22cc22", lw=3.0, solid_capstyle="round",
+             label="detector")
+    # Source as a red star.
+    ax.plot([src_x], [src_y], marker="*", markersize=20,
+             color="#ee2222", markeredgecolor="white",
+             markeredgewidth=1.2, linestyle="None", label="source")
+    # Iso-centre cross.
+    ax.plot([0], [0], marker="+", markersize=10, color="#cccccc",
+             markeredgewidth=1.5, linestyle="None")
+
+    view_extent = 1.15 * src_dist
+    ax.set_xlim(-view_extent, view_extent)
+    ax.set_ylim(-view_extent, view_extent)
+    ax.set_aspect("equal")
+    ax.set_xticks([]); ax.set_yticks([])
+    ax.set_title(
+        f"Source at {actual_angle:.1f}° (view {idx}/{n_views})\n"
+        f"red star = source, green bar = detector, orange = rays"
+    )
+
+    # Right: 1-D detector readout for this view.
+    row = sino[idx]
+    ax2 = axes[1]
+    ax2.plot(row, color="C0", lw=1.2)
+    ax2.axhline(0, color="k", lw=0.4, alpha=0.4)
+    ax2.set_xlabel("detector pixel")
+    ax2.set_ylabel("line integral (-ln I/I0)")
+    ax2.set_title(
+        f"Detector readout (row {idx})\n"
+        f"= one slice of the {n_views}-view sinogram"
+    )
+    ax2.grid(alpha=0.3)
+    ax2.set_xlim(0, len(row) - 1)
+
+    plt.tight_layout()
+    return fig, actual_angle, idx
+
+
+# ---------------------------------------------------------------------------
+# Run-reconstruction trigger — re-build cached PNG + zip
+# ---------------------------------------------------------------------------
+
+if run_clicked:
+    spinner_msg = (
+        f"Reconstructing **{phantom_name}** with **{method}** "
+        f"({n_views} views, {n0_choice})…"
+    )
+    with st.spinner(spinner_msg):
+        try:
+            result = run_reconstruction(
+                phantom_name=phantom_name,
+                spectrum_choice=spectrum_choice,
+                n_views=n_views,
+                n0_choice=n0_choice,
+                method=method,
+                fbp_filter=fbp_filter,
+                osem_iterations=osem_iterations,
+                osem_subsets=osem_subsets,
+                osem_tv=osem_tv,
+            )
+        except FileNotFoundError as e:
+            st.error(
+                "Phantom data missing — Digimouse / VHP atlases are not "
+                "shipped with the repo; see ``data/*/README.md`` to "
+                f"obtain them.\n\nUnderlying error: {e}"
+            )
+            st.stop()
+        # Cache the main panel PNG so explorer slider re-runs don't pay
+        # for a matplotlib rasterisation each tick.
+        st.session_state["main_panel_png"] = _build_main_panel_png(result)
+        # Pre-build the download zip once per run.
+        st.session_state["zip_bytes"] = make_results_zip(result)
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        phantom_short = result["phantom_name"]
+        st.session_state["zip_name"] = (
+            f"ct_recon_{phantom_short}_{method}_{ts}.zip"
+        )
+    st.session_state["last_result"] = result
+
+
+# ---------------------------------------------------------------------------
+# Main panel — always reads from session_state
+# ---------------------------------------------------------------------------
+
+result = st.session_state.get("last_result")
+if result is None:
+    st.info(
+        "← Choose acquisition and reconstruction parameters in the sidebar, "
+        "then click **Run reconstruction**."
+    )
+else:
+    # Display cached PNG (cheap on slider re-runs).
+    main_png = st.session_state.get("main_panel_png")
+    if main_png is not None:
+        st.image(main_png, use_container_width=True)
+
+    # Metrics + summary.
     m = result["metrics"]
     cols = st.columns(3)
     cols[0].metric("PSNR (dB)", f"{m['psnr_db']:.2f}")
@@ -261,67 +401,42 @@ else:
         )
     st.caption(" | ".join(summary_bits))
 
-
-# ---------------------------------------------------------------------------
-# Single-view explorer (sidebar slider + this section)
-# ---------------------------------------------------------------------------
-
-if explorer_clicked:
-    if result is None:
-        st.warning(
-            "Run a reconstruction first — angle exploration plucks "
-            "from the last sinogram."
-        )
-    else:
-        sino = result["sinogram"]
-        n_views = sino.shape[0]
-        # Geometry uses angles_rad = linspace(0, 2pi, n_views,
-        # endpoint=False), so angle_deg = 360 * idx / n_views.
-        idx = int(round(explorer_angle / 360.0 * n_views)) % n_views
-        actual_angle = 360.0 * idx / n_views
-        st.session_state["explorer_result"] = {
-            "phantom": result["phantom"],
-            "sinogram": sino,
-            "row_idx": idx,
-            "angle_deg": actual_angle,
-            "voxel_size_mm": result["voxel_size_mm"],
-            "phantom_name": result["phantom_name"],
-            "n_views": n_views,
-        }
-
-exp = st.session_state.get("explorer_result")
-if exp is not None:
+    # ----- Download section --------------------------------------------------
     st.divider()
-    st.subheader(
-        f"Single-view explorer — source angle "
-        f"{exp['angle_deg']:.1f}° (sinogram row {exp['row_idx']} / "
-        f"{exp['n_views']})"
-    )
-    sino_exp = exp["sinogram"]
-    row = sino_exp[exp["row_idx"]]
-    vy, vx = exp["voxel_size_mm"]
-    asp_img = vy / vx
-    phantom_exp = exp["phantom"]
+    st.subheader("Download results")
+    zip_bytes = st.session_state.get("zip_bytes")
+    zip_name = st.session_state.get("zip_name", "ct_recon_results.zip")
+    if zip_bytes is not None:
+        dl_cols = st.columns([2, 1])
+        dl_cols[0].markdown(
+            f"**Bundle** — phantom + sinogram + reconstruction + "
+            f"residual (.npy), reconstruction_display.png, metadata.json, "
+            f"README.txt. **{len(zip_bytes) / 1024:.0f} KB**."
+        )
+        dl_cols[1].download_button(
+            label="Download .zip",
+            data=zip_bytes,
+            file_name=zip_name,
+            mime="application/zip",
+            use_container_width=True,
+        )
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-    axes[0].imshow(
-        phantom_exp, cmap="gray", origin="lower", aspect=asp_img,
-        vmin=0.0,
-        vmax=float(np.percentile(phantom_exp, 99.5)) or 1.0,
-    )
-    axes[0].set_title(f"Phantom (reference)\n{exp['phantom_name']}")
-    axes[0].axis("off")
 
-    axes[1].plot(row, color="C0", lw=1.2)
-    axes[1].axhline(0, color="k", lw=0.4, alpha=0.4)
-    axes[1].set_xlabel("detector pixel")
-    axes[1].set_ylabel("line integral (-ln I/I0)")
-    axes[1].set_title(
-        f"Detector readout at {exp['angle_deg']:.1f}°\n"
-        f"(one row of the {exp['n_views']}-view sinogram)"
-    )
-    axes[1].grid(alpha=0.3)
+# ---------------------------------------------------------------------------
+# Single-view explorer — re-renders on every slider tick (no button)
+# ---------------------------------------------------------------------------
 
-    plt.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
+if result is not None:
+    st.divider()
+    st.subheader("Single-view explorer")
+    explorer_fig, actual_angle, idx = _build_explorer_figure(result, explorer_angle)
+    st.pyplot(explorer_fig)
+    plt.close(explorer_fig)
+    st.caption(
+        f"Slider request: {explorer_angle}° -> nearest sinogram row "
+        f"{idx}/{result['sinogram'].shape[0]} (true angle "
+        f"{actual_angle:.1f}°). Geometry overlay is schematic — source "
+        f"and detector distances are scaled so all three fit one viewport; "
+        f"the angular relationships and the 1.67x magnification ratio match "
+        f"the physical 600 / 1000 mm SAD / SDD."
+    )

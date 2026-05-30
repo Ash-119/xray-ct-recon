@@ -30,8 +30,11 @@ Design notes:
 """
 from __future__ import annotations
 
+import datetime
+import io
 import json
 import time
+import zipfile
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -427,3 +430,152 @@ def run_reconstruction(
         "osem_subsets": osem_subsets if method == "OSEM" else None,
         "osem_tv": osem_tv if method == "OSEM" else None,
     }
+
+
+# ---------------------------------------------------------------------------
+# Results bundle (zip) — for the download button
+# ---------------------------------------------------------------------------
+
+def _array_to_npy_bytes(arr: np.ndarray) -> bytes:
+    """Serialize a numpy array to .npy file bytes (memory only, no temp file)."""
+    buf = io.BytesIO()
+    np.save(buf, np.asarray(arr))
+    return buf.getvalue()
+
+
+def _recon_display_png_bytes(result: dict) -> bytes:
+    """Render the reconstruction as a standalone PNG for the zip."""
+    import matplotlib
+    matplotlib.use("Agg", force=False)
+    import matplotlib.pyplot as plt
+
+    phantom = result["phantom"]
+    recon = result["recon"]
+    vy, vx = result["voxel_size_mm"]
+    vmax = float(np.percentile(phantom, 99.5)) if phantom.max() > 0 else 1.0
+
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.imshow(
+        recon, cmap="gray", origin="lower", aspect=vy / vx,
+        vmin=0.0, vmax=vmax,
+    )
+    title = (
+        f"{result.get('phantom_name', 'reconstruction')}  "
+        f"({result.get('method', 'recon')})\n"
+        f"PSNR = {result['metrics']['psnr_db']:.2f} dB  |  "
+        f"SSIM = {result['metrics']['ssim']:.3f}"
+    )
+    ax.set_title(title)
+    ax.axis("off")
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=140, bbox_inches="tight")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def _zip_readme(result: dict) -> str:
+    Ny, Nx = result["phantom"].shape
+    vy, vx = result["voxel_size_mm"]
+    n_v, n_d = result["sinogram"].shape
+    return (
+        "xray-ct-recon — Streamlit demo (Stage 6.5) results bundle\n"
+        "==========================================================\n\n"
+        "Files\n"
+        "-----\n"
+        f"phantom.npy                — ground-truth mu map (1/cm).\n"
+        f"                             shape = ({Ny}, {Nx}), float32.\n"
+        f"sinogram.npy               — simulated fan-beam line integrals\n"
+        f"                             p = -ln(I/I0), dimensionless.\n"
+        f"                             shape = ({n_v}, {n_d}), float32.\n"
+        f"reconstruction.npy         — reconstructed mu map (1/cm), same\n"
+        f"                             shape as phantom. FBP may have\n"
+        f"                             small negatives at edges; OSEM is\n"
+        f"                             clipped >= 0 internally.\n"
+        f"residual.npy               — reconstruction - phantom (1/cm).\n"
+        f"reconstruction_display.png — standalone PNG render of the\n"
+        f"                             reconstruction (origin='lower').\n"
+        f"metadata.json              — all sidebar parameters + measured\n"
+        f"                             PSNR / SSIM / recon time, plus the\n"
+        f"                             timestamp and shapes.\n\n"
+        "Conventions\n"
+        "-----------\n"
+        f"All 2-D arrays use NumPy (row, col) = (y, x) order, voxel size\n"
+        f"vy = {vy:.4f} mm, vx = {vx:.4f} mm. Display in the app uses\n"
+        f"matplotlib origin='lower', i.e. row 0 is at the bottom of the\n"
+        f"image. For Digimouse and VHP thorax slices the loader flips the\n"
+        f"y axis at load time so that the head (Digimouse) / anterior\n"
+        f"(VHP) ends up at the top of the displayed image.\n\n"
+        "Units\n"
+        "-----\n"
+        f"mu: 1/cm. Sinogram line integrals: dimensionless (mu * path\n"
+        f"length in cm integrated along each ray).\n\n"
+        "Reproduce\n"
+        "---------\n"
+        f"Open the repo's Streamlit app (`streamlit run app.py`) and set\n"
+        f"the sidebar parameters listed in metadata.json. The forward and\n"
+        f"reverse pipelines are deterministic given the same seed.\n"
+    )
+
+
+def _result_metadata(result: dict) -> dict:
+    """Pull the JSON-serializable fields out of a run_reconstruction result."""
+    return {
+        "phantom_name": result["phantom_name"],
+        "spectrum_choice": result["spectrum_choice"],
+        "effective_energy_keV": result["effective_energy_keV"],
+        "n_views": result["n_views"],
+        "n0_choice": result["n0_choice"],
+        "method": result["method"],
+        "fbp_filter": result.get("fbp_filter"),
+        "osem_iterations": result.get("osem_iterations"),
+        "osem_subsets": result.get("osem_subsets"),
+        "osem_tv": result.get("osem_tv"),
+        "voxel_size_mm": [float(v) for v in result["voxel_size_mm"]],
+        "phantom_shape": list(result["phantom"].shape),
+        "sinogram_shape": list(result["sinogram"].shape),
+        "metrics": {k: float(v) for k, v in result["metrics"].items()},
+    }
+
+
+def make_results_zip(result: dict, metadata: Optional[dict] = None) -> bytes:
+    """Bundle a finished reconstruction into a downloadable zip.
+
+    Contents (file names match what the Streamlit "Download results" button
+    produces):
+
+    - ``phantom.npy``, ``sinogram.npy``, ``reconstruction.npy``,
+      ``residual.npy`` — raw arrays (NumPy .npy format).
+    - ``reconstruction_display.png`` — single-pane recon render.
+    - ``metadata.json`` — all sidebar params + metrics + timestamp.
+    - ``README.txt`` — describes contents, units, axis conventions.
+
+    Parameters
+    ----------
+    result : dict
+        Output of ``run_reconstruction``.
+    metadata : dict, optional
+        Extra metadata to merge into ``metadata.json``. Defaults to the
+        parameter+metrics dict derived from ``result``.
+    """
+    residual = (result["recon"] - result["phantom"]).astype(np.float32)
+
+    meta = _result_metadata(result)
+    if metadata:
+        meta.update(metadata)
+    meta["timestamp_utc"] = (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("phantom.npy", _array_to_npy_bytes(result["phantom"]))
+        zf.writestr("sinogram.npy", _array_to_npy_bytes(result["sinogram"]))
+        zf.writestr("reconstruction.npy", _array_to_npy_bytes(result["recon"]))
+        zf.writestr("residual.npy", _array_to_npy_bytes(residual))
+        zf.writestr("reconstruction_display.png", _recon_display_png_bytes(result))
+        zf.writestr("metadata.json", json.dumps(meta, indent=2, sort_keys=True))
+        zf.writestr("README.txt", _zip_readme(result))
+    return buf.getvalue()

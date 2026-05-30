@@ -17,6 +17,7 @@ from src.streamlit_pipeline import (
     PHANTOM_LOADERS,
     SPECTRUM_CHOICES,
     load_phantom_2d,
+    make_results_zip,
     run_reconstruction,
 )
 
@@ -157,3 +158,77 @@ def test_vhp_thorax_2d_loads_and_recons():
     recon = result["recon"]
     assert not np.isnan(recon).any()
     assert recon.shape[0] == 512 and recon.shape[1] == 512
+
+
+# ---------------------------------------------------------------------------
+# Results-zip bundle
+# ---------------------------------------------------------------------------
+
+def _quick_result_for_zip():
+    """Cheap FBP run on Shepp-Logan, used as input to the zip tests."""
+    return run_reconstruction(
+        phantom_name="Shepp-Logan (analytic 2D)",
+        spectrum_choice="Monochromatic 80 keV",
+        n_views=60, n0_choice="noise-free",
+        method="FBP", fbp_filter="hamming",
+    )
+
+
+def test_make_results_zip_contains_expected_entries():
+    """The zip must contain all the files documented in the user-facing
+    download description; missing entries would silently break the
+    deliverable for users."""
+    import io
+    import zipfile
+
+    result = _quick_result_for_zip()
+    zip_bytes = make_results_zip(result)
+    assert isinstance(zip_bytes, (bytes, bytearray))
+    assert len(zip_bytes) > 1024, "zip suspiciously small"
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        names = set(zf.namelist())
+    expected = {
+        "phantom.npy",
+        "sinogram.npy",
+        "reconstruction.npy",
+        "residual.npy",
+        "reconstruction_display.png",
+        "metadata.json",
+        "README.txt",
+    }
+    missing = expected - names
+    assert not missing, f"missing entries in zip: {missing}"
+
+
+def test_make_results_zip_metadata_round_trip():
+    """metadata.json must parse as JSON and carry the run parameters +
+    metrics so a downloaded bundle is self-describing without the app."""
+    import io
+    import json
+    import zipfile
+
+    result = run_reconstruction(
+        phantom_name="Uniform disk (sanity check)",
+        spectrum_choice="Monochromatic 80 keV",
+        n_views=60, n0_choice="1e4 (low-dose)",
+        method="OSEM",
+        osem_iterations=2, osem_subsets=2, osem_tv=0.0,
+    )
+    zip_bytes = make_results_zip(result)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        meta = json.loads(zf.read("metadata.json").decode("utf-8"))
+        # README is plain text — must decode without errors.
+        readme = zf.read("README.txt").decode("utf-8")
+        # phantom.npy must be a parseable numpy array.
+        phantom_arr = np.load(io.BytesIO(zf.read("phantom.npy")))
+
+    assert meta["phantom_name"] == result["phantom_name"]
+    assert meta["method"] == "OSEM"
+    assert meta["osem_iterations"] == 2
+    assert "psnr_db" in meta["metrics"]
+    assert "ssim" in meta["metrics"]
+    assert "timestamp_utc" in meta
+    assert "1/cm" in readme                                  # units doc
+    assert "origin='lower'" in readme                        # axis convention
+    assert phantom_arr.shape == result["phantom"].shape
