@@ -145,6 +145,18 @@ with st.sidebar:
         "Source angle (degrees)", 0, 359, 0, key="explorer_angle",
     )
 
+    st.divider()
+    st.markdown("**Server control**")
+    st.caption(
+        "Click below to stop the Streamlit server. You can then "
+        "safely close the browser tab."
+    )
+    if st.button("🛑 Shutdown server", type="secondary"):
+        st.success("Server shutting down... close this tab.")
+        import os, signal, time
+        time.sleep(0.5)             # let the success banner render
+        os.kill(os.getpid(), signal.SIGTERM)
+
 
 # ---------------------------------------------------------------------------
 # Helpers — rendered figures are cached as PNG bytes in session_state so
