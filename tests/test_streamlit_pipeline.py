@@ -193,12 +193,50 @@ def test_make_results_zip_contains_expected_entries():
         "sinogram.npy",
         "reconstruction.npy",
         "residual.npy",
+        "phantom.dcm",
+        "reconstruction.dcm",
         "reconstruction_display.png",
         "metadata.json",
         "README.txt",
     }
     missing = expected - names
     assert not missing, f"missing entries in zip: {missing}"
+
+
+def test_make_results_zip_dicom_files_loadable():
+    """The two DCMs in the zip must be readable by pydicom and must
+    contain the same shape as the npy arrays they mirror. Also confirms
+    the study UID is shared between the two (they belong to one study,
+    different series)."""
+    import io
+    import zipfile
+
+    import pydicom
+
+    result = _quick_result_for_zip()
+    zip_bytes = make_results_zip(result)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        phantom_dcm = pydicom.dcmread(io.BytesIO(zf.read("phantom.dcm")))
+        recon_dcm = pydicom.dcmread(io.BytesIO(zf.read("reconstruction.dcm")))
+
+    # Shape parity with the .npy arrays in the bundle.
+    Ny, Nx = result["phantom"].shape
+    assert (int(phantom_dcm.Rows), int(phantom_dcm.Columns)) == (Ny, Nx)
+    assert (int(recon_dcm.Rows), int(recon_dcm.Columns)) == (Ny, Nx)
+
+    # Both reference the same DICOM study but separate series.
+    assert phantom_dcm.StudyInstanceUID == recon_dcm.StudyInstanceUID
+    assert phantom_dcm.SeriesInstanceUID != recon_dcm.SeriesInstanceUID
+
+    # Pixel spacing matches the run's voxel size.
+    vy, vx = result["voxel_size_mm"]
+    assert [float(v) for v in phantom_dcm.PixelSpacing] == pytest.approx(
+        [vy, vx], abs=1e-6,
+    )
+
+    # SeriesDescription reflects the phantom name + method.
+    assert result["phantom_name"] in str(phantom_dcm.SeriesDescription)
+    assert result["method"] in str(recon_dcm.SeriesDescription)
 
 
 def test_make_results_zip_metadata_round_trip():

@@ -492,6 +492,15 @@ def _zip_readme(result: dict) -> str:
         f"                             small negatives at edges; OSEM is\n"
         f"                             clipped >= 0 internally.\n"
         f"residual.npy               — reconstruction - phantom (1/cm).\n"
+        f"phantom.dcm                — same image as phantom.npy in DICOM\n"
+        f"                             format. HU-rescaled with mu_water\n"
+        f"                             = 0.184 1/cm (water -> HU = 0, air\n"
+        f"                             -> HU = -1000). Open with 3D\n"
+        f"                             Slicer / RadiAnt / Horos / OHIF.\n"
+        f"reconstruction.dcm         — same as reconstruction.npy in DICOM\n"
+        f"                             format. Same HU rescale; suitable\n"
+        f"                             for clinical viewers' default\n"
+        f"                             soft-tissue window (W=400, L=40).\n"
         f"reconstruction_display.png — standalone PNG render of the\n"
         f"                             reconstruction (origin='lower').\n"
         f"metadata.json              — all sidebar parameters + measured\n"
@@ -545,6 +554,8 @@ def make_results_zip(result: dict, metadata: Optional[dict] = None) -> bytes:
 
     - ``phantom.npy``, ``sinogram.npy``, ``reconstruction.npy``,
       ``residual.npy`` — raw arrays (NumPy .npy format).
+    - ``phantom.dcm``, ``reconstruction.dcm`` — same images as DICOM
+      (HU-rescaled, single slice, mu_water = 0.184) for clinical viewers.
     - ``reconstruction_display.png`` — single-pane recon render.
     - ``metadata.json`` — all sidebar params + metrics + timestamp.
     - ``README.txt`` — describes contents, units, axis conventions.
@@ -557,6 +568,9 @@ def make_results_zip(result: dict, metadata: Optional[dict] = None) -> bytes:
         Extra metadata to merge into ``metadata.json``. Defaults to the
         parameter+metrics dict derived from ``result``.
     """
+    from .dicom_export import array_to_dicom, save_dicom_bytes
+    from pydicom.uid import generate_uid
+
     residual = (result["recon"] - result["phantom"]).astype(np.float32)
 
     meta = _result_metadata(result)
@@ -569,12 +583,34 @@ def make_results_zip(result: dict, metadata: Optional[dict] = None) -> bytes:
         .replace("+00:00", "Z")
     )
 
+    # Phantom and reconstruction share a Study UID so a viewer groups
+    # them under one "study" but keeps separate series so they can be
+    # swapped between in Slicer / RadiAnt.
+    study_uid = generate_uid()
+    voxel_size_mm = tuple(result["voxel_size_mm"])
+    # DICOM SpecificCharacterSet defaults to ISO_IR 100 (Latin-1). The
+    # em-dash and similar punctuation are not Latin-1 encodable and would
+    # be silently replaced — keep series descriptions ASCII-only.
+    phantom_ds = array_to_dicom(
+        result["phantom"], voxel_size_mm,
+        series_description=f"Phantom (ground truth) - {result['phantom_name']}",
+        study_instance_uid=study_uid,
+    )
+    method = result["method"]
+    recon_ds = array_to_dicom(
+        result["recon"], voxel_size_mm,
+        series_description=f"Reconstruction ({method}) - {result['phantom_name']}",
+        study_instance_uid=study_uid,
+    )
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("phantom.npy", _array_to_npy_bytes(result["phantom"]))
         zf.writestr("sinogram.npy", _array_to_npy_bytes(result["sinogram"]))
         zf.writestr("reconstruction.npy", _array_to_npy_bytes(result["recon"]))
         zf.writestr("residual.npy", _array_to_npy_bytes(residual))
+        zf.writestr("phantom.dcm", save_dicom_bytes(phantom_ds))
+        zf.writestr("reconstruction.dcm", save_dicom_bytes(recon_ds))
         zf.writestr("reconstruction_display.png", _recon_display_png_bytes(result))
         zf.writestr("metadata.json", json.dumps(meta, indent=2, sort_keys=True))
         zf.writestr("README.txt", _zip_readme(result))
