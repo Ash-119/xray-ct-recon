@@ -151,7 +151,7 @@ with st.sidebar:
         "Click below to stop the Streamlit server. You can then "
         "safely close the browser tab."
     )
-    if st.button("🛑 Shutdown server", type="secondary"):
+    if st.button("Shutdown server", type="secondary"):
         st.success("Server shutting down... close this tab.")
         import os, signal, time
         time.sleep(0.5)             # let the success banner render
@@ -379,7 +379,7 @@ if run_clicked:
 result = st.session_state.get("last_result")
 if result is None:
     st.info(
-        "← Choose acquisition and reconstruction parameters in the sidebar, "
+        "Choose acquisition and reconstruction parameters in the sidebar, "
         "then click **Run reconstruction**."
     )
 else:
