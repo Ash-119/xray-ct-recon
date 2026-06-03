@@ -54,5 +54,8 @@ results/figures/_diag_*.png
 # Intermediate cache (cone-beam sinos + recons, MB-sized .npy files)
 results/intermediate/
 
+# Internal-only app validation report (development record, not for public repo)
+results/app_validation_report.md
+
 # Internal-only reference notes (CC scratchpad, not for public repo)
 reference_for_xray_ct.md
