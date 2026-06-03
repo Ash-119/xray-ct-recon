@@ -299,10 +299,10 @@ pip install -r requirements.txt
 ```
 
 For GPU acceleration, install the PyTorch wheel matching your CUDA
-driver — see the sibling project [`xray-projection-sim`'s GPU setup
-section](../xray-projection-sim/README.md#gpu-setup-optional) for the
-exact incantation per CUDA version. PyPI's default `pip install torch`
-is CPU-only.
+driver. See the sibling project
+[`xray-projection-sim`](https://github.com/Ash-119/xray-projection-sim)
+for an example GPU setup. PyPI's default `pip install torch` is
+CPU-only.
 
 ### Optional datasets
 
@@ -539,9 +539,3 @@ published references, or regression tests before being committed.
 
 [MIT](LICENSE). Third-party data (Digimouse atlas, VHP DICOM series)
 retain their own licences — see the respective source pages.
-
----
-
-## Author
-
-**Ash Hsu** — MS student, Medical Imaging.
